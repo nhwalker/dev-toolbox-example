@@ -75,6 +75,49 @@ GUI apps (VS Code, Eclipse) work inside a toolbox because Toolbx shares the
 host's Wayland/X11 sockets — just run `code` or `eclipse` from inside the
 container.
 
+## Using without toolbox (plain podman)
+
+`host/toolbox-podman` does the same job on hosts that have podman but no
+`toolbox` command. A Toolbx container is just a podman container created
+with a particular set of flags plus a user account matching the host's;
+the script does both directly:
+
+```sh
+host/toolbox-podman create          # create the container
+host/toolbox-podman enter           # interactive login shell (creates it if needed)
+host/toolbox-podman run mvn verify  # one-shot command, then exit
+host/toolbox-podman list            # containers created this way
+host/toolbox-podman rm              # delete it
+```
+
+Defaults are the image `localhost/rhel9-dev-toolbox` and the container name
+`rhel9-dev`, overridable with `--image` / `--container` or the
+`DEV_TOOLBOX_IMAGE` / `DEV_TOOLBOX_CONTAINER` environment variables. A
+non-`localhost/` image is pulled automatically, so the published image
+works too:
+
+```sh
+host/toolbox-podman -i ghcr.io/nhwalker/rhel9-dev-toolbox:latest create
+```
+
+`make podman-create` / `make podman-enter` are the toolbox-free
+counterparts of `make create` / `make enter`.
+
+The container shares the host's network, PID and IPC namespaces, runs
+`--privileged --security-opt label=disable` with `--userns=keep-id` so
+files keep your uid, and bind-mounts your `$HOME`, `/tmp` (which carries
+the X11 socket), `/` at `/run/host`, `$XDG_RUNTIME_DIR` (Wayland, PipeWire,
+the session bus, and the podman socket described below) and the system
+D-Bus socket. `run` and `enter` both use a login shell, so
+`/etc/profile.d` — `JAVA_HOME`, `CONTAINER_HOST`, `DOCKER_HOST` — applies
+as it does under toolbox.
+
+Unlike `toolbox`, the script sets up no GPU device passthrough, so GUI apps
+fall back to software rendering. This is the one deliberate gap; everything
+else, including the podman/Testcontainers integration below, works the
+same. `host/toolbox-podman` is a host-side helper and is not baked into the
+image (unlike the commands under `bin/`).
+
 ## Cline
 
 Cline ships three ways in this image:
@@ -118,8 +161,9 @@ duplicate the host's image store. Instead the image ships
 `podman`. It talks to the **host's** podman over the rootless API socket
 at `$XDG_RUNTIME_DIR/podman/podman.sock`, which Toolbx already
 bind-mounts into every toolbox (the same mechanism that shares the
-Wayland socket). Containers you start from inside the toolbox are
-ordinary host containers — siblings of the toolbox, not children.
+Wayland socket, and one `host/toolbox-podman` reproduces). Containers you
+start from inside the toolbox are ordinary host containers — siblings of
+the toolbox, not children.
 
 One-time setup **on the host** (the only step the image cannot do for
 you):
@@ -199,6 +243,8 @@ scripts/51-install-eclipse-bundles.sh  Installs eclipse-plugins/*.zip into Eclip
 eclipse-plugins/                 Drop-in folder for Eclipse plugin bundles
                                  (zip + .ius pairs, see its README)
 bin/eclipse-offline-package      Creates those bundles from a p2 update site
+host/toolbox-podman              Host-side helper: create/enter the image
+                                 with plain podman, no toolbox needed
 scripts/90-verify-tools.sh       Final smoke test of every installed tool
 .github/workflows/build-image.yml  CI/CD: lint + build (PRs), publish to
                                    GHCR (main, weekly schedule, manual runs)

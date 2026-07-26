@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# Run this repo's toolbox image with plain podman, on hosts where the
+# toolbox(1) command is not installed.
+#
+# Toolbx containers are ordinary podman containers created with a specific
+# set of flags (host network/ipc/pid, --privileged, --userns=keep-id, the
+# home directory and the session runtime dir bind-mounted in) plus a small
+# amount of setup inside the container (a user account matching the one on
+# the host). This script does both with podman directly, so the image is
+# usable without installing toolbox.
+#
+# It is a *host-side* helper — it is not baked into the image, unlike the
+# commands under bin/.
+#
+# Examples:
+#   host/toolbox-podman create            # create the container
+#   host/toolbox-podman enter             # interactive shell inside it
+#   host/toolbox-podman run mvn verify    # one-shot command
+#   host/toolbox-podman rm                # delete it again
+#
+# Deliberate difference from toolbox: no GPU device passthrough is set up,
+# so GUI apps (VS Code, Eclipse) run with software rendering. Everything
+# else — Wayland/X11, the session D-Bus, the host podman socket used by
+# podman-remote and Testcontainers — is shared the same way toolbox shares
+# it.
+set -euo pipefail
+
+IMAGE=${DEV_TOOLBOX_IMAGE:-localhost/rhel9-dev-toolbox}
+CONTAINER=${DEV_TOOLBOX_CONTAINER:-rhel9-dev}
+
+usage() {
+    cat <<'EOF'
+Usage: toolbox-podman [options] <command> [arguments]
+
+Create and enter this repo's toolbox image using plain podman, for hosts
+without the toolbox(1) command.
+
+Commands:
+  create              create the container (pulls the image if needed and
+                      it is not a localhost/ one)
+  enter               open an interactive login shell in the container,
+                      creating and starting it if necessary
+  run CMD [ARGS...]   run one command in the container (login shell, so
+                      JAVA_HOME and the podman/Testcontainers exports from
+                      /etc/profile.d are set), then exit
+  list                list containers created by this script
+  rm                  stop and delete the container
+  help                show this help
+
+Options (before the command):
+  -i, --image IMAGE       image to use
+                          (default: localhost/rhel9-dev-toolbox,
+                           override with $DEV_TOOLBOX_IMAGE)
+  -c, --container NAME    container name
+                          (default: rhel9-dev,
+                           override with $DEV_TOOLBOX_CONTAINER)
+  -h, --help              show this help
+
+The container shares the host's network, PID and IPC namespaces, runs with
+--userns=keep-id so files keep your uid, and bind-mounts:
+
+  $HOME                       your home directory
+  /tmp                        includes the X11 socket directory
+  /                           at /run/host, to reach host files
+  $XDG_RUNTIME_DIR            Wayland, PipeWire, session D-Bus and the
+                              rootless podman socket that the image's
+                              podman-remote and Testcontainers talk to
+  /run/dbus/system_bus_socket the system bus, when present
+
+For the podman socket to exist, run this once on the host:
+  systemctl --user enable --now podman.socket
+EOF
+}
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -i|--image)     IMAGE=${2:?--image needs a value}; shift 2 ;;
+        -c|--container) CONTAINER=${2:?--container needs a value}; shift 2 ;;
+        -h|--help)      usage; exit 0 ;;
+        --)             shift; break ;;
+        -*)             echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *)              break ;;
+    esac
+done
+
+HOST_UID=$(id -u)
+HOST_GID=$(id -g)
+HOST_USER=$(id -un)
+HOST_GROUP=$(id -gn)
+RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/${HOST_UID}}
+
+container_exists() {
+    podman container exists "${CONTAINER}"
+}
+
+container_running() {
+    [[ $(podman container inspect --format '{{.State.Running}}' "${CONTAINER}" 2>/dev/null) == true ]]
+}
+
+# Create the container, stopped. The command is a plain sleep: a toolbox
+# container is a long-lived shell host that you exec into, it has no
+# service of its own to run.
+create_container() {
+    if container_exists; then
+        die "container '${CONTAINER}' already exists (delete it with: $0 rm)"
+    fi
+
+    if ! podman image exists "${IMAGE}"; then
+        case ${IMAGE} in
+            localhost/*)
+                die "image '${IMAGE}' not found locally; build it first with 'make build'"
+                ;;
+            *)
+                echo "==> Pulling ${IMAGE}"
+                podman pull "${IMAGE}"
+                ;;
+        esac
+    fi
+
+    local args=(
+        --name "${CONTAINER}"
+        --hostname toolbox
+        --label com.github.containers.toolbox=true
+        --network host
+        --ipc host
+        --pid host
+        --privileged
+        --security-opt label=disable
+        --ulimit host
+        --user root:root
+        # --privileged brings the host's /dev along; give the container its
+        # own devpts anyway so `podman exec --tty` can allocate a terminal.
+        --mount "type=devpts,destination=/dev/pts"
+        --volume /:/run/host:rslave
+        --volume /tmp:/tmp:rslave
+    )
+
+    # keep-id maps your host uid to the same uid inside the container, so
+    # files written in $HOME stay yours. It only exists for rootless podman.
+    if [[ ${HOST_UID} -ne 0 ]]; then
+        args+=(--userns keep-id)
+    fi
+
+    if [[ ${HOME} != / && -d ${HOME} ]]; then
+        args+=(--volume "${HOME}:${HOME}:rslave")
+    fi
+    if [[ -d ${RUNTIME_DIR} ]]; then
+        args+=(--volume "${RUNTIME_DIR}:${RUNTIME_DIR}")
+    else
+        echo "NOTE: ${RUNTIME_DIR} does not exist; Wayland, the session bus" >&2
+        echo "      and the host podman socket will not be available inside." >&2
+    fi
+    if [[ -S /run/dbus/system_bus_socket ]]; then
+        args+=(--volume /run/dbus/system_bus_socket:/run/dbus/system_bus_socket)
+    fi
+
+    echo "==> Creating container '${CONTAINER}' from ${IMAGE}"
+    podman create "${args[@]}" --entrypoint /bin/sh "${IMAGE}" \
+        -c 'exec sleep infinity' >/dev/null
+}
+
+start_container() {
+    if ! container_running; then
+        echo "==> Starting container '${CONTAINER}'"
+        podman start "${CONTAINER}" >/dev/null
+    fi
+}
+
+# Give the container a user account matching the host one. toolbox does
+# this from its own `toolbox init-container` entry point; the image has no
+# copy of that, so do it here. Idempotent — it runs before every enter/run.
+init_container() {
+    podman exec --interactive --user root:root \
+        --env "HOST_UID=${HOST_UID}" \
+        --env "HOST_GID=${HOST_GID}" \
+        --env "HOST_USER=${HOST_USER}" \
+        --env "HOST_GROUP=${HOST_GROUP}" \
+        --env "HOST_HOME=${HOME}" \
+        --env "HOST_SHELL=${SHELL:-/bin/bash}" \
+        "${CONTAINER}" /bin/bash -s <<'EOF'
+set -euo pipefail
+
+# The host's login shell may not be installed in the image.
+shell=${HOST_SHELL}
+[ -x "${shell}" ] || shell=/bin/bash
+
+if ! getent group "${HOST_GID}" >/dev/null; then
+    groupadd --gid "${HOST_GID}" "${HOST_GROUP}"
+fi
+
+if ! getent passwd "${HOST_UID}" >/dev/null; then
+    # No --create-home: $HOME is the host's, bind-mounted in.
+    useradd --uid "${HOST_UID}" --gid "${HOST_GID}" \
+            --home-dir "${HOST_HOME}" --no-create-home \
+            --shell "${shell}" "${HOST_USER}"
+fi
+
+# Passwordless sudo, as in a real toolbox: the container is throwaway and
+# `sudo dnf install` is how you add a missing package to it.
+sudoers=/etc/sudoers.d/toolbox-podman
+mkdir -p "$(dirname "${sudoers}")"
+printf '%s ALL=(ALL) NOPASSWD: ALL\n' "${HOST_USER}" > "${sudoers}"
+chmod 0440 "${sudoers}"
+EOF
+}
+
+# Env vars worth carrying into the container: displays, the session bus,
+# the ssh agent, terminal capabilities. Only the ones actually set on the
+# host are passed through.
+exec_env_args() {
+    local args=(--env "HOME=${HOME}" --env "USER=${HOST_USER}")
+    local var
+    for var in XDG_RUNTIME_DIR DISPLAY WAYLAND_DISPLAY XAUTHORITY \
+               XDG_SESSION_TYPE DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK \
+               TERM COLORTERM LANG; do
+        if [[ -n ${!var:-} ]]; then
+            args+=(--env "${var}=${!var}")
+        fi
+    done
+    printf '%s\n' "${args[@]}"
+}
+
+# Start in the host's current directory when it also exists inside the
+# container (anything under $HOME or /tmp does), otherwise in $HOME.
+workdir() {
+    if podman exec --user "${HOST_UID}:${HOST_GID}" "${CONTAINER}" \
+            test -d "${PWD}" 2>/dev/null; then
+        echo "${PWD}"
+    else
+        echo "${HOME}"
+    fi
+}
+
+ensure_ready() {
+    if ! container_exists; then
+        create_container
+    fi
+    start_container
+    init_container
+}
+
+enter_container() {
+    local env_args=()
+    mapfile -t env_args < <(exec_env_args)
+    ensure_ready
+    exec podman exec --interactive --tty \
+        --user "${HOST_UID}:${HOST_GID}" \
+        --workdir "$(workdir)" \
+        "${env_args[@]}" \
+        "${CONTAINER}" \
+        /bin/bash -l
+}
+
+run_in_container() {
+    [[ $# -gt 0 ]] || die "run needs a command"
+    local env_args=()
+    local tty_args=()
+    mapfile -t env_args < <(exec_env_args)
+    if [[ -t 0 && -t 1 ]]; then
+        tty_args=(--tty)
+    fi
+    ensure_ready
+    # A login shell so /etc/profile.d (JAVA_HOME, CONTAINER_HOST,
+    # DOCKER_HOST, ...) is applied; "$@" keeps the arguments intact.
+    exec podman exec --interactive "${tty_args[@]}" \
+        --user "${HOST_UID}:${HOST_GID}" \
+        --workdir "$(workdir)" \
+        "${env_args[@]}" \
+        "${CONTAINER}" \
+        /bin/bash -l -c 'exec "$@"' bash "$@"
+}
+
+remove_container() {
+    container_exists || die "container '${CONTAINER}' does not exist"
+    echo "==> Removing container '${CONTAINER}'"
+    podman rm --force "${CONTAINER}" >/dev/null
+}
+
+list_containers() {
+    podman ps --all --filter label=com.github.containers.toolbox=true \
+        --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+}
+
+command_name=${1:-enter}
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+
+# Validate the command (and answer `help`) before looking for podman, so a
+# typo or a help request reports the useful thing on a host without podman.
+case ${command_name} in
+    create|enter|run|list|rm) ;;
+    help) usage; exit 0 ;;
+    *) echo "ERROR: unknown command: ${command_name}" >&2; usage >&2; exit 2 ;;
+esac
+
+command -v podman >/dev/null 2>&1 || die "'podman' not found on PATH"
+
+case ${command_name} in
+    create) create_container ;;
+    enter)  enter_container ;;
+    run)    run_in_container "$@" ;;
+    list)   list_containers ;;
+    rm)     remove_container ;;
+esac
